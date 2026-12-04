@@ -27,7 +27,9 @@ async function lookupViewer(org, token) {
   try {
     [info, me] = await Promise.all([client.request('/api/v2/tokens/me'), client.request('/api/v2/users/me').catch(() => null)]);
   } catch (err) {
-    if (err.status === 401) throw authError(401, 'Your Genesys sign-in has expired. Sign in again.');
+    // Genesys can end a token well before its stated expiry (idle timeouts, the viewer's Genesys
+    // login ending), so pass on what it said.
+    if (err.status === 401) throw authError(401, `Genesys ended this sign-in (${String(err.message).replace(/^Genesys 401 on [^:]+: /, '')}).`);
     throw err;
   }
   const clientId = info.oAuthClient?.id;

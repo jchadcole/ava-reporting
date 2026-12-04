@@ -37,7 +37,8 @@ const TLS_KEY = process.env.TLS_KEY_FILE;
 const TRUST_PROXY = process.env.TRUST_PROXY === 'true';
 // Who may show the page in a frame: Genesys Cloud's own app domains in every region,
 // including FedRAMP (us-gov-pure.cloud). Override with a space-separated list.
-const FRAME_ANCESTORS = process.env.FRAME_ANCESTORS || "'self' https://*.mypurecloud.com https://*.mypurecloud.ie https://*.mypurecloud.de https://*.mypurecloud.jp https://*.mypurecloud.com.au https://*.pure.cloud https://*.us-gov-pure.cloud";
+const GENESYS_DOMAINS = 'https://*.mypurecloud.com https://*.mypurecloud.ie https://*.mypurecloud.de https://*.mypurecloud.jp https://*.mypurecloud.com.au https://*.pure.cloud https://*.us-gov-pure.cloud';
+const FRAME_ANCESTORS = process.env.FRAME_ANCESTORS || `'self' ${GENESYS_DOMAINS}`;
 
 const CONTENT_TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
 const ID_PATTERN = /^[A-Za-z0-9_.:?=&%-]{1,200}$/;
@@ -77,7 +78,7 @@ function securityHeaders(req, res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   // Keeps sign-in codes and tokens in the URL out of Referer headers.
   res.setHeader('Referrer-Policy', 'no-referrer');
-  res.setHeader('Content-Security-Policy', `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; form-action 'self' https:; base-uri 'none'; object-src 'none'; frame-ancestors ${FRAME_ANCESTORS}`);
+  res.setHeader('Content-Security-Policy', `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; form-action 'self' https:; base-uri 'none'; object-src 'none'; frame-src 'self' ${GENESYS_DOMAINS}; frame-ancestors ${FRAME_ANCESTORS}`);
   if (isHttps(req)) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
 }
 

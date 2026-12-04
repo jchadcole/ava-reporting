@@ -164,7 +164,7 @@
     } catch (err) {
       if (seq !== loadSeq || err.name === 'AbortError') return;
       if (err.needsSignIn) {
-        showSignedOut('Your dashboard sign-in has expired.');
+        showSignedOut(`Your dashboard sign-in has expired. ${err.message}`);
         return;
       }
       if (poll) {
