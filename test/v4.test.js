@@ -109,6 +109,8 @@ test('server: security headers allow framing by Genesys only, and API needs a vi
     const page = await fetch(`${base}/`);
     const csp = page.headers.get('content-security-policy');
     assert.match(csp, /frame-ancestors 'self' https:\/\/\*\.mypurecloud\.com/);
+    // The hidden silent sign-in frame loads Genesys login and then this page.
+    assert.match(csp, /frame-src 'self' https:\/\/\*\.mypurecloud\.com/);
     assert.match(csp, /us-gov-pure\.cloud/);
     const orgs = await (await fetch(`${base}/api/orgs`)).json();
     assert.equal(orgs.signIn, 'genesys');

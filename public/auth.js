@@ -11,10 +11,20 @@
 // viewer starts, or one after a redirect that never came back, opens Genesys sign-in in a pop-up
 // instead. The pop-up passes the one-time code back through the server (see /auth/relay); only
 // this frame holds the PKCE verifier needed to use it.
+//
+// Genesys can end a dashboard token long before its stated expiry (idle timeouts, the viewer's
+// Genesys login ending). So before asking the viewer to click Sign in, the page first tries a
+// silent sign-in in a hidden frame: while the viewer's Genesys login is still active, Genesys
+// sends the frame straight back here with a new code, and nobody sees a thing. When Genesys
+// would show a login page instead, that page refuses to load in a frame, and after a short wait
+// the page falls back to the button (or a redirect where one can work).
 window.AvaAuth = (function () {
   const PREFIX = 'ava-auth:';
   const FRAME_TRY_KEY = 'ava-auth-frame-try';
   const FRAME_FAIL_WINDOW_MS = 12 * 3_600_000;
+  const SILENT_TIMEOUT_MS = 10_000;
+  const SILENT_AFTER_LOAD_MS = 1_500;
+  const SILENT_MESSAGE = 'ava-silent-signin';
   let mode = 'server';
   let orgs = [];
   let currentOrg = '';
@@ -86,6 +96,13 @@ window.AvaAuth = (function () {
     const stateParam = q.get('state') || h.get('state');
     if (!stateParam || !(q.get('code') || h.get('access_token') || q.get('error') || h.get('error'))) return null;
     const error = q.get('error_description') || h.get('error_description') || q.get('error') || h.get('error');
+    if (stateParam.startsWith('s.')) {
+      // This page is the hidden silent sign-in frame: hand the result to the page that made it.
+      if (window.parent !== window) {
+        window.parent.postMessage({ type: SILENT_MESSAGE, state: stateParam, code: q.get('code'), accessToken: h.get('access_token'), expiresIn: Number(h.get('expires_in')) || 0, error }, location.origin);
+      }
+      return { popup: true };
+    }
     if (stateParam.startsWith('p.')) {
       await finishPopup(stateParam, q.get('code'), error);
       return { popup: true };
@@ -105,8 +122,8 @@ window.AvaAuth = (function () {
     }
   }
 
-  async function authorizeUrl(org, { popup = false } = {}) {
-    const stateParam = (popup ? 'p.' : '') + randomString(24);
+  async function authorizeUrl(org, { popup = false, silent = false } = {}) {
+    const stateParam = (popup ? 'p.' : silent ? 's.' : '') + randomString(24);
     const pending = { org: org.key, returnTo: location.pathname + location.search + location.hash, redirectUri: redirectUri() };
     const p = new URLSearchParams({ client_id: org.signIn.clientId, redirect_uri: pending.redirectUri, state: stateParam });
     if (org.signIn.grant === 'implicit' && !popup) {
@@ -157,20 +174,76 @@ window.AvaAuth = (function () {
     throw new Error('Sign-in timed out. Try again.');
   }
 
+  // Silent sign-in in a hidden frame. Resolves true with a new token, or false when Genesys
+  // wants the viewer to log in (or anything else goes wrong). Calls made at the same time share
+  // one attempt.
+  let silentRun = null;
+  function silentSignIn(orgKey) {
+    if (mode !== 'genesys' || store.get('signedOut')) return Promise.resolve(false);
+    if (!silentRun) silentRun = trySilent(orgKey).catch(() => false).finally(() => { silentRun = null; });
+    return silentRun;
+  }
+
+  async function trySilent(orgKey) {
+    const org = orgs.find((o) => o.key === orgKey);
+    if (!org?.signIn?.clientId || !document.body) return false;
+    const { url, stateParam, pending } = await authorizeUrl(org, { silent: true });
+    const frame = document.createElement('iframe');
+    frame.hidden = true;
+    frame.tabIndex = -1;
+    frame.setAttribute('aria-hidden', 'true');
+    try {
+      const result = await new Promise((resolve) => {
+        let afterLoad = null;
+        const timer = setTimeout(() => done(null), SILENT_TIMEOUT_MS);
+        function done(value) {
+          clearTimeout(timer);
+          clearTimeout(afterLoad);
+          window.removeEventListener('message', onMessage);
+          resolve(value);
+        }
+        function onMessage(e) {
+          if (e.origin !== location.origin || e.source !== frame.contentWindow) return;
+          if (e.data?.type !== SILENT_MESSAGE || e.data.state !== stateParam) return;
+          done(e.data);
+        }
+        window.addEventListener('message', onMessage);
+        // A frame that finished loading without sending a result landed on Genesys's login page
+        // (which refuses to show in a frame), so stop waiting soon after.
+        frame.addEventListener('load', () => {
+          clearTimeout(afterLoad);
+          afterLoad = setTimeout(() => done(null), SILENT_AFTER_LOAD_MS);
+        });
+        frame.src = url;
+        document.body.appendChild(frame);
+      });
+      if (!result || result.error) return false;
+      if (result.accessToken) saveToken(pending.org, result.accessToken, result.expiresIn || 3600);
+      else if (result.code) await exchange(pending, result.code);
+      else return false;
+      return true;
+    } finally {
+      frame.remove();
+    }
+  }
+
   // Make sure the viewer has a token for this org. Redirects to sign in when that can work on
   // its own; returns false when the viewer needs to press Sign in (signed out, or in a frame
   // where redirects can't finish).
   async function ensure(orgKey) {
     currentOrg = orgKey;
     if (mode !== 'genesys' || token(orgKey)) return true;
-    if (store.get('signedOut') || frameRedirectFailed()) return false;
+    if (store.get('signedOut')) return false;
+    if (await silentSignIn(orgKey)) return true;
+    if (frameRedirectFailed()) return false;
     await redirectSignIn(orgKey);
     return false;
   }
 
-  // fetch with the viewer's token. On an expired or rejected token, signs in again when it can,
-  // and otherwise throws an error with needsSignIn, so the page can offer a Sign in button.
-  async function apiFetch(url, opts = {}) {
+  // fetch with the viewer's token. On an expired or rejected token, signs in again when it can
+  // (silently first, then by redirect) and retries once, and otherwise throws an error with
+  // needsSignIn, so the page can offer a Sign in button.
+  async function apiFetch(url, opts = {}, retried = false) {
     const headers = { ...(opts.headers || {}) };
     const t = mode === 'genesys' ? token(currentOrg) : null;
     if (t) headers['X-Genesys-Token'] = t;
@@ -178,9 +251,12 @@ window.AvaAuth = (function () {
     if (res.status === 401 && mode === 'genesys') {
       const body = await res.clone().json().catch(() => ({}));
       if (body.signIn) {
+        // Another call may already have renewed the token while this one was in flight.
+        if (!retried && token(currentOrg) && token(currentOrg) !== t) return apiFetch(url, opts, true);
         store.del(`token:${currentOrg}`);
         // Avoid a sign-in loop when Genesys keeps rejecting fresh tokens.
         const recent = Date.now() - (store.get('signedInAt') || 0) < 20_000;
+        if (!recent && !retried && (await silentSignIn(currentOrg))) return apiFetch(url, opts, true);
         if (!recent && !frameRedirectFailed()) await redirectSignIn(currentOrg);
         throw Object.assign(new Error(body.error || 'Sign in again.'), { needsSignIn: true });
       }
